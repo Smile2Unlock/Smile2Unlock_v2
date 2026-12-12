@@ -1,11 +1,14 @@
 use std::ops::{Deref, DerefMut};
 
+#[cfg(unix)]
+use crate::ffi::mem_noaccess;
+
 #[cfg(target_os = "linux")]
 use crate::ffi::{mem_no_dump, mem_wipe_on_fork};
 
 use crate::{
     MemoryError,
-    ffi::{mem_alloc, mem_dealloc, mem_lock, mem_noaccess, mem_readonly, mem_readwrite, mem_unlock},
+    ffi::{mem_alloc, mem_dealloc, mem_lock, mem_readonly, mem_readwrite, mem_unlock},
     ptr_ops::{ptr_deref, ptr_deref_mut, ptr_drop_in_place, ptr_fill_zero, secure_zero},
 };
 
@@ -153,6 +156,9 @@ impl<T> Cell<T> {
         ptr_fill_zero(val_ptr);
         std::mem::forget(value);
 
+        #[cfg(windows)]
+        mem_readonly(ptr, len)?;
+        #[cfg(unix)]
         mem_noaccess(ptr, len)?;
 
         Ok(Cell {
@@ -161,16 +167,18 @@ impl<T> Cell<T> {
     }
 
     pub fn low_priv(&mut self) -> Result<(), MemoryError> {
-        // Lowest privilege on both platforms. Project patch: Windows now
-        // seals with PAGE_NOACCESS (was PAGE_READONLY); the page is only
-        // readable/writable during a read()/write() guard and restored to
-        // no-access when the guard drops. VirtualLock happens before the
-        // seal (Windows: PAGE_NOACCESS pages cannot be VirtualLock'ed, so
-        // the lock must precede the seal, which is the construction order).
-        mem_noaccess(self.ptr, std::mem::size_of::<T>())
+        // Windows must stay PAGE_READONLY: making a VirtualLock'ed page
+        // PAGE_NOACCESS drops the lock, so the secret could be paged out.
+        #[cfg(windows)]
+        let ret = self.read_only();
+
+        #[cfg(unix)]
+        let ret = self.no_access();
+
+        ret
     }
 
-    #[allow(dead_code)]
+    #[cfg(unix)]
     pub fn no_access(&mut self) -> Result<(), MemoryError> {
         mem_noaccess(self.ptr, std::mem::size_of::<T>())
     }
@@ -228,6 +236,9 @@ impl<const N: usize> Cell<[u8; N]> {
         guard.mark_written();
         init(unsafe { &mut *ptr });
 
+        #[cfg(windows)]
+        mem_readonly(ptr, len)?;
+        #[cfg(unix)]
         mem_noaccess(ptr, len)?;
 
         Ok(Cell {
