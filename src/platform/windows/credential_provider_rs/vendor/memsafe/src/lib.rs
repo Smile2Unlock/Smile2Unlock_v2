@@ -13,8 +13,8 @@ pub use mem_safe::{MemSafe, MemSafeRead, MemSafeWrite};
 pub use secret::Secret;
 
 // Project production-gate tests (docs/windows_credential_provider_rust_plan.md):
-// - Windows idle seal is PAGE_NOACCESS, elevated only during read/write
-//   guards (dump/reading protection).
+// - Windows idle seal is PAGE_READONLY, elevated only during write guards,
+//   and the page stays VirtualLock'ed (PAGE_NOACCESS would drop the lock).
 // - Panic during construction rolls back the protected page cleanly
 //   (exception unwinding).
 // - Repeated lock/unlock cycles neither leak nor panic (lock-page quota
@@ -25,7 +25,7 @@ mod project_tests {
 
     use super::*;
     use winapi::um::memoryapi::VirtualQuery;
-    use winapi::um::winnt::{MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+    use winapi::um::winnt::{MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE};
 
     fn protection_of(ptr: *const u8) -> u32 {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
@@ -35,12 +35,12 @@ mod project_tests {
     }
 
     #[test]
-    fn windows_idle_seal_is_page_noaccess() {
+    fn windows_idle_seal_is_read_only() {
         let mut secret = Secret::<64>::new_with(|page| page.fill(0x41)).unwrap();
         let ptr = secret.cell_ptr();
 
-        // Idle: sealed, cannot be read (or dumped) without elevation.
-        assert_eq!(protection_of(ptr), PAGE_NOACCESS);
+        // Idle: sealed against writes.
+        assert_eq!(protection_of(ptr), PAGE_READONLY);
 
         {
             let view = secret.read().unwrap();
@@ -48,14 +48,14 @@ mod project_tests {
             assert_eq!(*view, [0x41; 64]);
         }
         // Guard dropped: sealed again.
-        assert_eq!(protection_of(ptr), PAGE_NOACCESS);
+        assert_eq!(protection_of(ptr), PAGE_READONLY);
 
         {
             let mut view = secret.write().unwrap();
             assert_eq!(protection_of(ptr), PAGE_READWRITE);
             view.fill(0x42);
         }
-        assert_eq!(protection_of(ptr), PAGE_NOACCESS);
+        assert_eq!(protection_of(ptr), PAGE_READONLY);
 
         // Stale-pointer hygiene: a fresh read sees the new content and the
         // same sealed state (the old guard's pointer is unusable by borrow
@@ -64,7 +64,27 @@ mod project_tests {
         assert_eq!(*view, [0x42; 64]);
         assert_eq!(protection_of(ptr), PAGE_READONLY);
         drop(view);
-        assert_eq!(protection_of(ptr), PAGE_NOACCESS);
+        assert_eq!(protection_of(ptr), PAGE_READONLY);
+    }
+
+    #[test]
+    fn windows_page_stays_locked_across_guards() {
+        use winapi::um::memoryapi::VirtualUnlock;
+
+        let mut secret = Secret::<64>::new_with(|page| page.fill(0x41)).unwrap();
+        drop(secret.write().unwrap());
+        drop(secret.read().unwrap());
+
+        let view = secret.read().unwrap();
+        // VirtualUnlock fails with ERROR_NOT_LOCKED on an unlocked page, so
+        // success shows the lock outlived the seals above.
+        let unlocked = unsafe { VirtualUnlock(view.as_ptr().cast_mut().cast(), 64) };
+        assert_ne!(
+            unlocked,
+            0,
+            "page lost its lock: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     #[test]
